@@ -4,8 +4,8 @@
 //   * negotiated link rate  TX / RX   (Mbps)           - Native WiFi API (wlanapi)
 //   * measured throughput   upload / download (KB/s or MB/s) - adapter byte counters (iphlpapi)
 //   * signal strength       (dBm, plus quality in %)   - Native WiFi API
-// and draws them as three stacked live graphs. All samples are appended to
-// WifiGraphWin_log.csv in the working directory.
+// and draws them as four stacked live graphs, including the connected channel.
+// All samples are appended to WifiGraphWin_log.csv in the working directory.
 //
 // Build (MSVC, "x64 Native Tools Command Prompt"):
 //   cl /EHsc /O2 /DUNICODE /D_UNICODE WifiGraphWin.cpp /link /SUBSYSTEM:WINDOWS ^
@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <ctime>
 #include <deque>
@@ -57,6 +58,7 @@ struct Sample {
     double rssiDbm = 0;        // dBm
     bool   rssiEstimated = false;    // true if estimated from signal quality
     int    qualityPercent = 0; // 0..100 %
+    int    channel = 0;         // current WiFi channel, or 0 when unavailable
     bool   connected = false;
 };
 
@@ -109,7 +111,7 @@ static FILE* OpenLog() {
     if (ftell(logFile) == 0)
         fputs("timestamp,adapter,ssid,link_tx_mbps,link_rx_mbps,"
               "upload_KBps,download_KBps,upload_MBps,download_MBps,"
-              "signal_dbm,signal_percent\n", logFile);
+              "signal_dbm,signal_percent,channel_number\n", logFile);
     return logFile;
 }
 
@@ -122,7 +124,7 @@ static void LogSample(FILE* logFile, const Series& series, const Sample& sample)
 
     fprintf(logFile, "%s,\"%s\",\"%s\",", timestamp, Narrow(series.name).c_str(), Narrow(series.ssid).c_str());
     if (!sample.connected) {
-        fputs(",,,,,,,\n", logFile);                      // adapter not connected: blank fields
+        fputs(",,,,,,,,\n", logFile);                    // adapter not connected: blank fields
     } else {
         fprintf(logFile, "%.1f,%.1f,", sample.txMbps, sample.rxMbps);
         if (sample.hasThroughput)
@@ -130,7 +132,9 @@ static void LogSample(FILE* logFile, const Series& series, const Sample& sample)
                     sample.upBps / 1e6, sample.downBps / 1e6);
         else
             fputs(",,,,", logFile);                       // first sample: no delta yet
-        fprintf(logFile, "%.0f,%d\n", sample.rssiDbm, sample.qualityPercent);
+        fprintf(logFile, "%.0f,%d,", sample.rssiDbm, sample.qualityPercent);
+        if (sample.channel > 0) fprintf(logFile, "%d", sample.channel);
+        fputc('\n', logFile);
     }
     fflush(logFile);
 }
@@ -173,6 +177,14 @@ static void Poll(App& app) {
                 sample.rxMbps = association.ulRxRate / 1000.0;
                 sample.qualityPercent = (int)association.wlanSignalQuality;
                 sample.connected = true;
+
+                ULONG* pChannel = nullptr;
+                DWORD channelSize = 0;
+                if (WlanQueryInterface(app.wlanHandle, &interfaceInfo.InterfaceGuid, wlan_intf_opcode_channel_number,
+                                       nullptr, &channelSize, (PVOID*)&pChannel, nullptr) == ERROR_SUCCESS && pChannel) {
+                    sample.channel = (int)*pChannel;
+                }
+                if (pChannel) WlanFreeMemory(pChannel);
 
                 wchar_t ssid[64] = {};
                 MultiByteToWideChar(CP_UTF8, 0, (const char*)association.dot11Ssid.ucSSID,
@@ -261,9 +273,11 @@ typedef double (*Getter)(const Sample&, int pass);      // returns NAN when ther
 static double GLink(const Sample& sample, int pass) { return sample.connected ? (pass == 0 ? sample.txMbps : sample.rxMbps) : NAN; }
 static double GThr (const Sample& sample, int pass) { return (sample.connected && sample.hasThroughput) ? (pass == 0 ? sample.upBps : sample.downBps) : NAN; }
 static double GSig (const Sample& sample, int)      { return sample.connected ? sample.rssiDbm : NAN; }
+static double GChannel(const Sample& sample, int)    { return sample.connected && sample.channel > 0 ? sample.channel : NAN; }
 
 static void DrawPanel(HDC dc, const App& app, RECT panel, const std::wstring& title, Getter getValue, int passes,
-                      double scale, double yMin, double yMax, int gridDivisions, double windowStart, bool timeLabels) {
+                      double scale, double yMin, double yMax, int gridDivisions, double windowStart, bool timeLabels,
+                      bool integerLabels = false) {
     const COLORREF gridColor = RGB(58, 62, 72), textColor = RGB(200, 205, 215);
 
     SelectObject(dc, app.fontBold);
@@ -281,7 +295,8 @@ static void DrawPanel(HDC dc, const App& app, RECT panel, const std::wstring& ti
         int gridY = toPixelY(value);
         MoveToEx(dc, panel.left, gridY, nullptr); LineTo(dc, panel.right, gridY);
         wchar_t label[32];
-        if (range < 2) swprintf_s(label, L"%.2f", value);
+        if (integerLabels) swprintf_s(label, L"%.0f", value);
+        else if (range < 2) swprintf_s(label, L"%.2f", value);
         else if (range < 20) swprintf_s(label, L"%.1f", value);
         else swprintf_s(label, L"%.0f", value);
         Text(dc, panel.left - 6, gridY - 8, label, textColor, TA_RIGHT);
@@ -301,8 +316,9 @@ static void DrawPanel(HDC dc, const App& app, RECT panel, const std::wstring& ti
     IntersectClipRect(dc, panel.left, panel.top - 2, panel.right + 1, panel.bottom + 2);
     for (auto& entry : app.series) {
         const Series& series = entry.second;
-        for (int pass = 0; pass < passes; ++pass) {      // 0 = TX/upload (solid), 1 = RX/download (dashed)
-            HPEN linePen = CreatePen(pass == 0 ? PS_SOLID : PS_DASH, pass == 0 ? 2 : 1, series.color);
+        for (int pass = 0; pass < passes; ++pass) {      // 0 = TX/upload (adapter color), 1 = RX/download (yellow)
+            const COLORREF lineColor = pass == 0 ? series.color : RGB(255, 220, 80);
+            HPEN linePen = CreatePen(PS_SOLID, pass == 0 ? 2 : 1, lineColor);
             HGDIOBJ oldLinePen = SelectObject(dc, linePen);
             bool penDown = false;
             for (const Sample& sample : series.samples) {
@@ -336,10 +352,11 @@ static void Paint(HDC dc, const App& app, int width, int height) {
 
     double now = NowSec(app), windowStart = now - app.visibleSpanSec;
     double maxLinkMbps = 0, maxThroughputBps = 0;
+    int minChannel = INT_MAX, maxChannel = 0;
 
     // ---- header / legend
     int cursorY = 8;
-    Text(dc, 12, cursorY, L"WifiGraphWin  -  solid line = TX / upload,  dashed line = RX / download", textColor);
+    Text(dc, 12, cursorY, L"green line = TX / upload, yellow line = RX / download", textColor);
     cursorY += 24;
 
     for (auto& entry : app.series) {
@@ -366,30 +383,37 @@ static void Paint(HDC dc, const App& app, int width, int height) {
         Text(dc, 40 + nameSize.cx, cursorY, linkLine, textColor);
         Text(dc, 40, cursorY + 18, statsLine, textColor);
 
-        HPEN penSolid = CreatePen(PS_SOLID, 2, series.color), penDashed = CreatePen(PS_DASH, 1, series.color);
+        HPEN penSolid = CreatePen(PS_SOLID, 2, series.color);
+        HPEN penYellow = CreatePen(PS_SOLID, 1, RGB(255, 220, 80));
         HGDIOBJ oldPen = SelectObject(dc, penSolid); MoveToEx(dc, 12, cursorY + 5, nullptr);  LineTo(dc, 30, cursorY + 5);
-        SelectObject(dc, penDashed);                 MoveToEx(dc, 12, cursorY + 12, nullptr); LineTo(dc, 30, cursorY + 12);
-        SelectObject(dc, oldPen); DeleteObject(penSolid); DeleteObject(penDashed);
+        SelectObject(dc, penYellow);                  MoveToEx(dc, 12, cursorY + 12, nullptr); LineTo(dc, 30, cursorY + 12);
+        SelectObject(dc, oldPen); DeleteObject(penSolid); DeleteObject(penYellow);
         cursorY += 42;
 
         for (const Sample& sample : series.samples) {
             if (sample.timeSec < windowStart || !sample.connected) continue;
             maxLinkMbps = std::max(maxLinkMbps, std::max(sample.txMbps, sample.rxMbps));
             if (sample.hasThroughput) maxThroughputBps = std::max(maxThroughputBps, std::max(sample.upBps, sample.downBps));
+            if (sample.channel > 0) {
+                minChannel = std::min(minChannel, sample.channel);
+                maxChannel = std::max(maxChannel, sample.channel);
+            }
         }
     }
     if (!app.status.empty()) { Text(dc, 12, cursorY, app.status, RGB(255, 120, 120)); cursorY += 20; }
 
-    // ---- three stacked panels
+    // ---- four stacked panels
     const int titleHeight = 18, panelGap = 8, panelLeft = 70, panelRight = width - 20;
     int panelsTop = cursorY + 4, panelsBottom = height - 48;
-    int availHeight = panelsBottom - panelsTop - 3 * titleHeight - 2 * panelGap;
+    int availHeight = panelsBottom - panelsTop - 4 * titleHeight - 3 * panelGap;
     if (availHeight < 120 || panelRight - panelLeft < 50) return;
-    int linkHeight = availHeight * 40 / 100, throughputHeight = availHeight * 30 / 100;
-    int signalHeight = availHeight - linkHeight - throughputHeight;
+    int linkHeight = availHeight * 30 / 100, throughputHeight = availHeight * 25 / 100;
+    int signalHeight = availHeight * 22 / 100;
+    int channelHeight = availHeight - linkHeight - throughputHeight - signalHeight;
     RECT linkPanel{ panelLeft, panelsTop + titleHeight, panelRight, panelsTop + titleHeight + linkHeight };
     RECT throughputPanel{ panelLeft, linkPanel.bottom + panelGap + titleHeight, panelRight, linkPanel.bottom + panelGap + titleHeight + throughputHeight };
     RECT signalPanel{ panelLeft, throughputPanel.bottom + panelGap + titleHeight, panelRight, throughputPanel.bottom + panelGap + titleHeight + signalHeight };
+    RECT channelPanel{ panelLeft, signalPanel.bottom + panelGap + titleHeight, panelRight, signalPanel.bottom + panelGap + titleHeight + channelHeight };
 
     // 1) link rate
     DrawPanel(dc, app, linkPanel, L"Link rate (Mbps)", GLink, 2, 1.0, 0, NiceMax(maxLinkMbps > 0 ? maxLinkMbps : 100), 5, windowStart, false);
@@ -401,7 +425,14 @@ static void Paint(HDC dc, const App& app, int width, int height) {
     DrawPanel(dc, app, throughputPanel, useMegabytes ? L"Throughput (MB/s)" : L"Throughput (KB/s)", GThr, 2, throughputScale, 0, throughputMax, 5, windowStart, false);
 
     // 3) signal strength
-    DrawPanel(dc, app, signalPanel, L"Signal strength (dBm)", GSig, 1, 1.0, -100, -30, 7, windowStart, true);
+    DrawPanel(dc, app, signalPanel, L"Signal strength (dBm)", GSig, 1, 1.0, -100, -30, 7, windowStart, false);
+
+    // 4) connected WiFi channel
+    int channelMin = minChannel == INT_MAX ? 0 : std::max(0, ((minChannel - 1) / 5) * 5);
+    int channelMax = maxChannel == 0 ? 5 : ((maxChannel + 5) / 5) * 5;
+    if (channelMax <= channelMin) channelMax = channelMin + 5;
+    DrawPanel(dc, app, channelPanel, L"WiFi channel", GChannel, 1, 1.0,
+              channelMin, channelMax, 5, windowStart, true, true);
 
     Text(dc, width / 2, height - 20,
          L"Keys: 1=1 min  2=5 min  3=15 min  4=60 min  C=clear   |   logging to WifiGraphWin_log.csv",

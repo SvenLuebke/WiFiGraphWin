@@ -65,7 +65,8 @@ const COLORS=['#3ddc84','#4ea3ff','#ffa63c','#e664c8','#d9b800','#2fc4d6'];
 const PANELS=[
  {id:'link',title:'Link rate',unit:'Mbps',lines:[{k:'tx',n:'TX',s:1},{k:'rx',n:'RX',s:0}]},
  {id:'thr',title:'Throughput',unit:'KB/s',bytes:1,lines:[{k:'up',n:'Upload',s:1},{k:'dn',n:'Download',s:0}]},
- {id:'sig',title:'Signal strength',unit:'dBm',fixed:[-100,-30],lines:[{k:'dbm',n:'Signal',s:1}]}
+ {id:'sig',title:'Signal strength',unit:'dBm',fixed:[-100,-30],lines:[{k:'dbm',n:'Signal',s:1}]},
+ {id:'channel',title:'WiFi channel',unit:'',integer:true,lines:[{k:'channel',n:'Channel',s:1}]}
 ];
 let S=[],on=new Set(),full=[0,0],view=[0,0],drag=null;
 
@@ -78,13 +79,14 @@ function parse(txt){
  const h=splitLine(L[0]).map(s=>s.trim().toLowerCase());
  const ix=(...n)=>{for(const k of n){const i=h.indexOf(k);if(i>=0)return i}return -1};
  const I={t:ix('timestamp'),ad:ix('adapter'),ssid:ix('ssid'),tx:ix('link_tx_mbps','tx_mbps'),rx:ix('link_rx_mbps','rx_mbps'),
-  up:ix('upload_kbps'),dn:ix('download_kbps'),dbm:ix('signal_dbm'),pct:ix('signal_percent')};
+  up:ix('upload_kbps'),dn:ix('download_kbps'),dbm:ix('signal_dbm'),pct:ix('signal_percent'),ch:ix('channel_number','channel')};
+ if(I.ch<0)I.ch=h.length;
  if(I.t<0)return[];
  const n=(f,i)=>{if(i<0)return NaN;const v=f[i];return v===undefined||v.trim()===''?NaN:+v};
  const out=[];
  for(let k=1;k<L.length;k++){const f=splitLine(L[k]);const t=Date.parse((f[I.t]||'').trim().replace(' ','T'));if(isNaN(t))continue;
   out.push({t,ad:I.ad>=0?f[I.ad]:'WiFi',ssid:I.ssid>=0?f[I.ssid]:'',tx:n(f,I.tx),rx:n(f,I.rx),
-   up:n(f,I.up)*1000,dn:n(f,I.dn)*1000,dbm:n(f,I.dbm),pct:n(f,I.pct)})}
+   up:n(f,I.up)*1000,dn:n(f,I.dn)*1000,dbm:n(f,I.dbm),pct:n(f,I.pct),channel:n(f,I.ch)})}
  return out}
 
 async function load(files){
@@ -131,9 +133,11 @@ function layout(){
  const[t0,t1]=view,vis=S.filter(s=>on.has(s.name));
  PANELS.forEach(P=>{if(!P.has)return;
   if(P.fixed){[P.lo,P.hi]=P.fixed;P.sc=1;P.u=P.unit}
+  else if(P.integer){let min=Infinity,max=0;for(const s of vis){const i=lb(s.pts,t0),j=lb(s.pts,t1);for(let k=i;k<j;k++){const v=s.pts[k][P.lines[0].k];if(Number.isInteger(v)&&v>0){min=Math.min(min,v);max=Math.max(max,v)}}}
+   P.lo=min===Infinity?0:Math.max(0,Math.floor((min-1)/5)*5);P.hi=max===0?5:Math.ceil((max+1)/5)*5;if(P.hi<=P.lo)P.hi=P.lo+5;P.sc=1;P.u=P.unit}
   else{let m=0;for(const s of vis){const i=lb(s.pts,t0),j=lb(s.pts,t1);for(let k=i;k<j;k++){const p=s.pts[k];for(const l of P.lines){const v=p[l.k];if(v>m)m=v}}}
    P.lo=0;P.sc=1;P.u=P.unit;if(P.bytes){P.sc=m>=1e6?1e-6:1e-3;P.u=m>=1e6?'MB/s':'KB/s'}P.hi=nice(m*P.sc)}
-  P.h.innerHTML=`${P.title} <small>(${P.u})</small>`});
+  P.h.innerHTML=`${P.title}${P.u?` <small>(${P.u})</small>`:''}`});
  draw()}
 
 function size(cv){const d=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;if(cv.width!=w*d||cv.height!=h*d){cv.width=w*d;cv.height=h*d}
@@ -147,7 +151,7 @@ function drawPanel(P,g,W,H){
  const w=W-M.l-M.r,h=H-M.t-M.b,[t0,t1]=view;
  const X=t=>M.l+(t-t0)/(t1-t0)*w,Y=v=>M.t+h-(v-P.lo)/(P.hi-P.lo)*h;
  g.font='11px system-ui,sans-serif';g.lineWidth=1;g.strokeStyle=css('--grid');g.fillStyle=css('--mut');
- const dec=P.hi-P.lo<2?2:P.hi-P.lo<20?1:0;
+ const dec=P.integer?0:P.hi-P.lo<2?2:P.hi-P.lo<20?1:0;
  g.textAlign='right';g.textBaseline='middle';
  for(let i=0;i<=5;i++){const v=P.lo+(P.hi-P.lo)*i/5,y=Math.round(Y(v))+.5;g.beginPath();g.moveTo(M.l,y);g.lineTo(M.l+w,y);g.stroke();g.fillText(v.toFixed(dec),M.l-6,y)}
  g.textBaseline='top';
@@ -172,7 +176,7 @@ function exportSvg(){
  const palette={bg:css('--bg'),card:css('--card'),fg:css('--fg'),mut:css('--mut'),grid:css('--grid'),bd:css('--bd')};
  add(svg,'rect',{width,height,fill:palette.bg});
  const series=S.filter(s=>on.has(s.name));
- const hoverData=series.map(s=>({name:s.name,color:s.color,gap:s.gap,pts:s.pts.map(p=>[p.t,p.tx,p.rx,p.up,p.dn,p.dbm,p.pct,p.ssid])}));
+ const hoverData=series.map(s=>({name:s.name,color:s.color,gap:s.gap,pts:s.pts.map(p=>[p.t,p.tx,p.rx,p.up,p.dn,p.dbm,p.pct,p.ssid,p.channel])}));
  const metadata=add(svg,'metadata',{id:'hover-data'});metadata.textContent=JSON.stringify(hoverData);
  const overlays=[];
  let y=0,index=0;
@@ -188,11 +192,11 @@ function exportSvg(){
   text(group,13,titleY,P.title,{fill:palette.fg,'font-family':'system-ui,sans-serif','font-size':14,'font-weight':600});
   const measure=document.createElement('canvas').getContext('2d');
   measure.font='600 14px system-ui,sans-serif';
-  text(group,13+measure.measureText(P.title).width+5,titleY,`(${P.u})`,{fill:palette.mut,'font-family':'system-ui,sans-serif','font-size':12});
+  if(P.u)text(group,13+measure.measureText(P.title).width+5,titleY,`(${P.u})`,{fill:palette.mut,'font-family':'system-ui,sans-serif','font-size':12});
   const w=wrap.clientWidth-M.l-M.r,h=wrap.clientHeight-M.t-M.b,[t0,t1]=view;
   const x0=wrapX+M.l,y0=wrapY+M.t;
   const X=t=>wrapX+M.l+(t-t0)/(t1-t0)*w,Y=v=>wrapY+M.t+h-(v-P.lo)/(P.hi-P.lo)*h;
-  const dec=P.hi-P.lo<2?2:P.hi-P.lo<20?1:0;
+  const dec=P.integer?0:P.hi-P.lo<2?2:P.hi-P.lo<20?1:0;
   for(let i=0;i<=5;i++){
    const v=P.lo+(P.hi-P.lo)*i/5,gy=y0+h-h*i/5,gx=x0+w*i/5;
    add(group,'line',{x1:x0,y1:gy,x2:x0+w,y2:gy,stroke:palette.grid});
@@ -238,7 +242,7 @@ function exportSvg(){
   const timeLabel=(t,span)=>{const d=new Date(t),pad=n=>String(n).padStart(2,'0'),hm=pad(d.getHours())+':'+pad(d.getMinutes()),date=d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
    return span>=1e12?date+' '+hm:span>2*864e5?pad(d.getMonth()+1)+'-'+pad(d.getDate())+' '+hm:span>5*6e4?hm:hm+':'+pad(d.getSeconds())};
   const pathFor=(s,key,t0,t1,c,solid)=>{
-   const keys={tx:1,rx:2,up:3,dn:4,dbm:5},a=s.pts,index=keys[key];let low=0,high=a.length;
+   const keys={tx:1,rx:2,up:3,dn:4,dbm:5,channel:8},a=s.pts,index=keys[key];let low=0,high=a.length;
    while(low<high){const m=(low+high)>>1;a[m][0]<t0?low=m+1:high=m}
    const i=Math.max(0,low-1);low=i;high=a.length;while(low<high){const m=(low+high)>>1;a[m][0]<t1?low=m+1:high=m}
    const end=Math.min(a.length,low+1),count=end-i,chosen=[];
@@ -285,14 +289,14 @@ function exportSvg(){
    hitPanel.__cross.setAttribute('x1',panelX);hitPanel.__cross.setAttribute('x2',panelX);hitPanel.__cross.setAttribute('opacity',1);
    hitPanel.__markers.replaceChildren();
    const config=hitPanel.__config;
-   for(const {s,p} of rows){const valMap={tx:p[1],rx:p[2],up:p[3],dn:p[4],dbm:p[5]};
+   for(const {s,p} of rows){const valMap={tx:p[1],rx:p[2],up:p[3],dn:p[4],dbm:p[5],channel:p[8]};
     for(const l of config.lines){const v=valMap[l.key];if(v==null)continue;const cy=config.y0+config.h-(v*config.sc-config.lo)/(config.hi-config.lo)*config.h;
      hitPanel.__markers.appendChild(make('circle',{cx:panelX,cy,r:3.5,fill:s.color}));
     }
    }
   });
   tipText.replaceChildren();
-  const lines=rows.length?[dateFmt(rows[0].p[0]),...rows.map(({s,p})=>s.name+(p[7]?' · '+p[7]:'')+'\\nLink TX '+fmt(p[1])+' / RX '+fmt(p[2],1,' Mbps')+(p[3]==null?'':' · Up '+fmtRate(p[3])+' / Down '+fmtRate(p[4]))+(p[5]==null?'':' · '+fmt(p[5],0,' dBm')+(p[6]==null?'':' ('+p[6]+'%)')))] :[];
+  const lines=rows.length?[dateFmt(rows[0].p[0]),...rows.map(({s,p})=>s.name+(p[7]?' · '+p[7]:'')+'\\nLink TX '+fmt(p[1])+' / RX '+fmt(p[2],1,' Mbps')+(p[3]==null?'':' · Up '+fmtRate(p[3])+' / Down '+fmtRate(p[4]))+(p[5]==null?'':' · '+fmt(p[5],0,' dBm')+(p[6]==null?'':' ('+p[6]+'%)'))+(p[8]==null?'':' · channel '+p[8]))] :[];
   if(!lines.length){tip.setAttribute('visibility','hidden');return}
   let maxWidth=0;lines.forEach((line,i)=>{const tx=make('text',{x:8,y:17+i*17});tx.textContent=line;tipText.appendChild(tx);maxWidth=Math.max(maxWidth,line.length*6.5)});
   const tw=maxWidth+16,th=lines.length*17+8,svgWidth=Number(svg.getAttribute('width')),svgHeight=Number(svg.getAttribute('height'));
@@ -330,7 +334,7 @@ function svgLinePath(s,key,t0,t1,w,X,Y,sc){
    if(mn[b]<0||v<a[mn[b]][key])mn[b]=k;if(mx[b]<0||v>a[mx[b]][key])mx[b]=k}
   for(let b=0;b<B;b++){if(mn[b]>=0){const p=mn[b],q=mx[b];if(p===q)idx.push(p);else p<q?idx.push(p,q):idx.push(q,p)}if(nan[b])idx.push(-1)}}
  let d='',pen=false,pt=0;
- for(const k of idx){if(k<0){pen=false;continue}const p=a[k],v=p[key];if(isNaN(v)){pen=false;continue}
+ for(const k of idx){if(k<0){pen=false;continue}const p=a[k],v=p[key];if(v==null||isNaN(v)){pen=false;continue}
   const gap=pen&&p.t-pt>s.gap,cmd=pen&&!gap?'L':'M';d+=`${cmd}${X(p.t)},${Y(v*sc)}`;pen=true;pt=p.t}
  return d}
 
@@ -355,7 +359,7 @@ async function exportPng(){
   g.fillText(P.title,13,titleY);
   const titleWidth=g.measureText(P.title).width;
   g.fillStyle=css('--mut');g.font='12px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif';
-  g.fillText(`(${P.u})`,13+titleWidth+5,titleY);
+  if(P.u)g.fillText(`(${P.u})`,13+titleWidth+5,titleY);
   const wrap=card.querySelector('.wrap'),wrapRect=wrap.getBoundingClientRect();
   const wrapX=wrapRect.left-cardRect.left,wrapY=y+wrapRect.top-cardRect.top;
   g.save();g.translate(wrapX,wrapY);drawPanel(P,g,wrap.clientWidth,wrap.clientHeight);g.restore();
@@ -402,7 +406,8 @@ function hover(e,P){
  tip.innerHTML=`<b>${new Date(rows[0].p.t).toLocaleString()}</b>`+rows.map(({s,p})=>
   `<div><span class="dot" style="background:${s.color}"></span> ${s.name.replace(/</g,'&lt;')}${p.ssid?' · '+p.ssid.replace(/</g,'&lt;'):''}<br>`+
   `Link TX ${f(p.tx,1,'')} / RX ${f(p.rx,1,' Mbps')}`+(isNaN(p.up)?'':` · Up ${fmtRate(p.up)} / Down ${fmtRate(p.dn)}`)+
-  (isNaN(p.dbm)?'':` · ${p.dbm.toFixed(0)} dBm${isNaN(p.pct)?'':' ('+p.pct+'%)'}`)+`</div>`).join('');
+  (isNaN(p.dbm)?'':` · ${p.dbm.toFixed(0)} dBm${isNaN(p.pct)?'':' ('+p.pct+'%)'}`)+
+  (isNaN(p.channel)?'':` · channel ${p.channel}`)+`</div>`).join('');
  tip.style.display='block';const r=tip.getBoundingClientRect();
  tip.style.left=Math.min(innerWidth-r.width-8,e.clientX+14)+'px';tip.style.top=Math.max(8,Math.min(innerHeight-r.height-8,e.clientY+14))+'px'}
 
